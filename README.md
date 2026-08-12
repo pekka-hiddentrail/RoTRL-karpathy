@@ -35,7 +35,7 @@ python wiki_ingest.py ./assets/md --wiki-dir ./wiki
 ```
 
 Re-running over the same directory updates existing pages in place rather than duplicating them
-(matched by slugified title). Re-running `extract_assets.py` skips a source's images/markdown that
+(matched by exact title). Re-running `extract_assets.py` skips a source's images/markdown that
 are already newer than the source file itself.
 
 ### Source types
@@ -94,9 +94,12 @@ wiki/
 Each wiki page has YAML frontmatter (`type`, `title`, `sources`, `updated`, and - for
 entities - `category`, a free-text classification like `npc`, `location`, or `item` that the
 model assigns and the index groups by) and uses `[[Title]]` wikilinks (Obsidian-compatible) to
-cross-reference other pages. After each run, every `[[Title]]` reference is checked against
-actual page titles; anything that doesn't resolve is logged in `log.md` as `BROKEN LINK` rather
-than silently left dangling or auto-stubbed.
+cross-reference other pages. Files are named after their literal title (e.g. `Boss Teedum.md`),
+not a slug - Obsidian resolves `[[wikilinks]]` against the filename itself, and a slug's hyphens
+aren't the spaces they replaced, so `[[Boss Teedum]]` would otherwise never find `boss-teedum.md`.
+After each run, every `[[Title]]` reference is checked against actual page titles; anything that
+doesn't resolve is logged in `log.md` as `BROKEN LINK` rather than silently left dangling or
+auto-stubbed.
 
 ## Tests
 
