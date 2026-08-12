@@ -411,7 +411,7 @@ def main():
     if not files:
         sys.exit(f"no files with extensions {sorted(extensions)} found under {args.source_dir}")
 
-    client = anthropic.Anthropic()
+    client = anthropic.Anthropic(max_retries=6)  # a large batch can hit a sustained overload window that outlasts the SDK's default of 2 retries
     args.wiki_dir.mkdir(parents=True, exist_ok=True)
 
     all_log_entries = []
