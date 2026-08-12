@@ -17,8 +17,8 @@ Python, not by the model.
 ```
 pip install -r requirements.txt
 
-# optional: convert PDFs in ./source into markdown + images first
-python pdf_asset_extraction.py ./source --out-dir ./assets
+# optional: convert everything in ./source into markdown + images first
+python extract_assets.py ./source --out-dir ./assets
 # no --mode given -> prompted to choose:
 #   1) markdown only
 #   2) images + markdown
@@ -29,41 +29,54 @@ python wiki_ingest.py ./assets/md --wiki-dir ./wiki
 ```
 
 Re-running over the same directory updates existing pages in place rather than duplicating them
-(matched by slugified title). Re-running `pdf_asset_extraction.py` skips a PDF's images/markdown that
-are already newer than the source file.
+(matched by slugified title). Re-running `extract_assets.py` skips a source's images/markdown that
+are already newer than the source file itself.
+
+### Source types
+
+`extract_assets.py` handles a directory containing any mix of these in one pass:
+
+| type | text | images |
+|---|---|---|
+| `.pdf` | per-page, column-aware | embedded images extracted |
+| `.jpg`/`.png`/... | none | the picture itself |
+| `.docx` | paragraphs, `Heading N` styles mapped to `#`/`##`/... | embedded images extracted |
+| `.txt` / `.md` | passed through as-is | none |
+
+A file that fails to extract is copied into `assets/skipped/` (the original in `source/` is left
+alone) and the run continues with everything else.
 
 ### Two independent steps
 
-`pdf_asset_extraction.py` treats image extraction and markdown generation as separate steps, run in
-that order:
+Image extraction and markdown generation are separate steps, run in that order:
 
-1. **images** - pull embedded images out of the PDF directly via `pymupdf` (not
-   `pymupdf4llm`'s own picture-detection, which misses large full-page illustrations),
-   drop anything under 200px on either side (thumbnails/icons/borders), then collapse
-   near-duplicates - the same illustration or background texture cropped/panned/resized
-   differently - down to just the largest copy. Two independent similarity checks feed
-   this: a spatial perceptual hash for near-identical framing, and a color-signature
-   check (mean + variance per channel) that catches textures cropped/panned differently,
-   which defeats the spatial hash. "Cutout" character art with a transparency soft mask
-   is composited onto white (rather than leaving whatever filler color - often black -
-   the opaque base layer used underneath the mask). Survivors land in `assets/images/`.
-2. **markdown** - extract page text and chunk it. A page only gets an `![]()` placeholder for
-   images that actually exist in `assets/images/` for that page. If the images step wasn't run,
-   the markdown comes out with no image references at all - it never invents a placeholder for
-   an image that isn't there. Also rejoins mid-sentence line breaks that `pymupdf4llm` sometimes
-   misreads as paragraph breaks (see `fix_broken_paragraphs`), and re-extracts multi-column pages
-   one column at a time when `pymupdf4llm`'s own layout engine would otherwise interleave text
-   from adjacent columns (see `detect_columns`).
+1. **images** - pull out embedded/standalone images (for PDFs, directly via `pymupdf`, not
+   `pymupdf4llm`'s own picture-detection, which misses large full-page illustrations), drop
+   anything under 200px on either side (thumbnails/icons/borders), flatten transparency onto
+   white (a "cutout" image's masked-out pixels are often filled with black otherwise), then
+   collapse near-duplicates - the same illustration or background texture cropped/panned/resized
+   differently - down to just the largest copy. Two independent similarity checks feed this: a
+   spatial perceptual hash for near-identical framing, and a color-signature check (mean +
+   variance per channel) that catches textures cropped/panned differently, which defeats the
+   spatial hash. Survivors land in `assets/images/`.
+2. **markdown** - extract text and chunk it. A page only gets an `![]()` placeholder for images
+   that actually exist in `assets/images/` for that page. If the images step wasn't run, the
+   markdown comes out with no image references at all - it never invents a placeholder for an
+   image that isn't there. For PDFs, this also rejoins mid-sentence line breaks that
+   `pymupdf4llm` sometimes misreads as paragraph breaks (see `fix_broken_paragraphs`), and
+   re-extracts multi-column pages one column at a time when `pymupdf4llm`'s own layout engine
+   would otherwise interleave text from adjacent columns (see `detect_columns`).
 
 `--mode md` skips step 1 entirely. `--mode both` runs both, in order.
 
 ## Output layout
 
 ```
-source/*.pdf          # raw PDFs, untouched
+source/               # raw source files, untouched (pdf/pictures/docx/txt/md)
 assets/
-  md/<slug>_pXX-pYY.md      # chunked markdown, one PDF's pages split across several files
-  images/<slug>_pXXX_NN.png # extracted images, decorative repeats filtered out
+  md/<slug>_pXX-pYY.md      # chunked markdown - PDFs chunk by page, docx/txt/md by character count
+  images/<slug>_pXXX_NN.png # extracted images, decorative/duplicate ones filtered out
+  skipped/               # sources that failed to extract, copied here for inspection
 wiki/
   index.md          # deterministically regenerated every run
   log.md            # append-only run history
@@ -78,17 +91,19 @@ wikilinks (Obsidian-compatible) to cross-reference other pages.
 ## Tests
 
 ```
-python tests/test_pdf_asset_extraction.py
+python tests/test_extract_assets.py
 ```
 
-Builds a small synthetic PDF on the fly (via `pymupdf`, no fixture files needed) covering: slugify,
-HTML-stripping/blank-line collapsing, mid-sentence paragraph-break repair, the minimum-size filter,
-the perceptual and color-signature image-dedup logic, the mode prompt, and an end-to-end run of
-both modes including idempotent re-runs.
+Builds small synthetic fixtures on the fly (via `pymupdf`/`python-docx`, no external fixture files
+needed) covering: slugify/source-slug collision-safety, HTML-stripping/blank-line collapsing,
+mid-sentence paragraph-break repair, the minimum-size filter, transparency flattening, the
+perceptual and color-signature image-dedup logic, multi-column detection, the mode prompt, each
+source type (PDF/picture/docx/txt/md), the skipped-on-failure behavior, and end-to-end runs
+including idempotent re-runs.
 
 ## Options
 
-`pdf_asset_extraction.py`
+`extract_assets.py`
 
 | flag | default | meaning |
 |---|---|---|
