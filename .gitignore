@@ -1,0 +1,6 @@
+source/
+assets/
+
+.env
+__pycache__/
+*.pyc
