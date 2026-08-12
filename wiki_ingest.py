@@ -155,9 +155,16 @@ GENERATE_TOOL = {
 }
 
 
-def slugify(title):
-    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
-    return slug or "untitled"
+def safe_filename(title):
+    """Obsidian resolves [[wikilinks]] by matching them against note filenames
+    directly (case-insensitively) - not the frontmatter title. A slug (lower-
+    case, hyphens instead of spaces) breaks that for any multi-word title:
+    [[Boss Teedum]] won't find "boss-teedum.md" - a hyphen isn't the space it
+    replaced, even though the matching is otherwise case-insensitive. Name
+    files after the literal title instead, stripping only characters that are
+    actually illegal in filenames."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", title).strip().rstrip(".")
+    return name or "untitled"
 
 
 def call_tool(client, model, system, user_content, tool):
@@ -222,7 +229,10 @@ def parse_frontmatter(text):
 
 
 def load_existing_pages(wiki_dir):
-    """slug -> {title, type, category, path, body} for every page currently in the wiki."""
+    """title -> {title, type, category, path, body} for every page currently in
+    the wiki. Keyed by title, not filename - analyze_source is instructed to
+    reuse an existing page's exact title verbatim for a match, so title is
+    the natural (and only reliable) lookup key."""
     pages = {}
     for type_name in ("entities", "concepts", "sources"):
         type_dir = wiki_dir / type_name
@@ -230,8 +240,9 @@ def load_existing_pages(wiki_dir):
             continue
         for path in type_dir.glob("*.md"):
             fields, body = parse_frontmatter(path.read_text(encoding="utf-8"))
-            pages[path.stem] = {
-                "title": fields.get("title", ""),
+            title = fields.get("title") or path.stem
+            pages[title] = {
+                "title": title,
                 "type": type_name,
                 "category": fields.get("category", ""),
                 "path": path,
@@ -244,10 +255,10 @@ TYPE_SINGULAR = {"sources": "source", "entities": "entity", "concepts": "concept
 
 
 def write_page(wiki_dir, type_name, title, body, sources, category=None):
-    slug = slugify(title)
+    filename = safe_filename(title)
     type_dir = wiki_dir / type_name
     type_dir.mkdir(parents=True, exist_ok=True)
-    path = type_dir / f"{slug}.md"
+    path = type_dir / f"{filename}.md"
     frontmatter = f"---\ntype: {TYPE_SINGULAR.get(type_name, type_name)}\ntitle: {title}\n"
     if category:
         frontmatter += f"category: {category}\n"
@@ -257,7 +268,7 @@ def write_page(wiki_dir, type_name, title, body, sources, category=None):
         f"---\n\n"
     )
     path.write_text(frontmatter + body.strip() + "\n", encoding="utf-8")
-    return slug
+    return filename
 
 
 def rebuild_index(wiki_dir):
@@ -340,8 +351,7 @@ def ingest_file(client, model, path, wiki_dir):
     existing_context = []
     for kind, items in (("entities", entities), ("concepts", concepts)):
         for item in items:
-            slug = slugify(item["name"])
-            existing = pages.get(slug)
+            existing = pages.get(item["name"])
             if existing:
                 existing_context.append(
                     f"[existing {kind[:-1]} page \"{existing['title']}\"]:\n{existing['body']}"
@@ -352,8 +362,8 @@ def ingest_file(client, model, path, wiki_dir):
     category_by_name = {e["name"]: e.get("category") for e in entities}
     is_existing_by_name = {item["name"]: item.get("is_existing", False) for item in entities + concepts}
 
-    source_slug = write_page(wiki_dir, "sources", path.name, generation.get("source_page", ""), [str(path)])
-    log_entries = [f"processed `{path}` -> sources/{source_slug}.md"]
+    source_filename = write_page(wiki_dir, "sources", path.stem, generation.get("source_page", ""), [str(path)])
+    log_entries = [f"processed `{path}` -> sources/{source_filename}.md"]
 
     omitted = [f for f in ("source_page", "entity_pages", "concept_pages") if f not in generation]
     if omitted:
@@ -363,19 +373,19 @@ def ingest_file(client, model, path, wiki_dir):
         if not entity.get("title") or not entity.get("content"):
             log_entries.append(f"NOTE: skipped a malformed entity_pages entry from `{path}`: {entity!r}")
             continue
-        slug = write_page(
+        filename = write_page(
             wiki_dir, "entities", entity["title"], entity["content"], [str(path)],
             category=category_by_name.get(entity["title"]),
         )
         verb = "merged into" if is_existing_by_name.get(entity["title"]) else "created"
-        log_entries.append(f"{verb} entities/{slug}.md from `{path}`")
+        log_entries.append(f"{verb} entities/{filename}.md from `{path}`")
     for concept in generation.get("concept_pages", []):
         if not concept.get("title") or not concept.get("content"):
             log_entries.append(f"NOTE: skipped a malformed concept_pages entry from `{path}`: {concept!r}")
             continue
-        slug = write_page(wiki_dir, "concepts", concept["title"], concept["content"], [str(path)])
+        filename = write_page(wiki_dir, "concepts", concept["title"], concept["content"], [str(path)])
         verb = "merged into" if is_existing_by_name.get(concept["title"]) else "created"
-        log_entries.append(f"{verb} concepts/{slug}.md from `{path}`")
+        log_entries.append(f"{verb} concepts/{filename}.md from `{path}`")
     if analysis.get("review_notes"):
         log_entries.append(f"REVIEW: {analysis['review_notes']}")
     return log_entries

@@ -49,7 +49,7 @@ class WikiTestCase(unittest.TestCase):
 class TestFrontmatter(WikiTestCase):
     def test_parse_frontmatter_roundtrip(self):
         wi.write_page(self.wiki_dir, "entities", "Kreed", "Some body text.", ["doc.md"], category="npc")
-        text = (self.wiki_dir / "entities" / "kreed.md").read_text(encoding="utf-8")
+        text = (self.wiki_dir / "entities" / "Kreed.md").read_text(encoding="utf-8")
         fields, body = wi.parse_frontmatter(text)
         self.assertEqual(fields["title"], "Kreed")
         self.assertEqual(fields["category"], "npc")
@@ -63,8 +63,22 @@ class TestFrontmatter(WikiTestCase):
 
     def test_write_page_omits_category_line_when_not_given(self):
         wi.write_page(self.wiki_dir, "concepts", "Some Concept", "body", ["s"])
-        text = (self.wiki_dir / "concepts" / "some-concept.md").read_text(encoding="utf-8")
+        text = (self.wiki_dir / "concepts" / "Some Concept.md").read_text(encoding="utf-8")
         self.assertNotIn("category:", text)
+
+    def test_write_page_names_file_after_literal_title_not_a_slug(self):
+        # regression: Obsidian resolves [[wikilinks]] against the filename,
+        # case-insensitively - but a hyphen (from slugifying a space) is not
+        # the same character as the space it replaced, so a slugified
+        # filename like "boss-teedum.md" never matches [[Boss Teedum]]. The
+        # file must be named after the title verbatim.
+        wi.write_page(self.wiki_dir, "entities", "Boss Teedum", "body", ["s"], category="npc")
+        self.assertTrue((self.wiki_dir / "entities" / "Boss Teedum.md").exists())
+
+    def test_write_page_strips_only_filesystem_illegal_characters(self):
+        filename = wi.write_page(self.wiki_dir, "entities", 'Kobold: "Bloodfang"?', "body", ["s"])
+        self.assertEqual(filename, "Kobold Bloodfang")
+        self.assertTrue((self.wiki_dir / "entities" / "Kobold Bloodfang.md").exists())
 
 
 class TestIndexRebuild(WikiTestCase):
@@ -95,7 +109,7 @@ class TestIndexRebuild(WikiTestCase):
 class TestBrokenLinks(WikiTestCase):
     def test_flags_unresolved_wikilink(self):
         wi.write_page(self.wiki_dir, "entities", "Alice", "Friends with [[Bob]].", ["s"])
-        self.assertEqual(wi.find_broken_links(self.wiki_dir), ["entities/alice.md -> [[Bob]]"])
+        self.assertEqual(wi.find_broken_links(self.wiki_dir), ["entities/Alice.md -> [[Bob]]"])
 
     def test_ignores_resolved_wikilink(self):
         wi.write_page(self.wiki_dir, "entities", "Alice", "Friends with [[Bob]].", ["s"])
@@ -119,9 +133,9 @@ class TestIngestFileWithMockedLLM(WikiTestCase):
         with patch.object(wi, "analyze_source", return_value=analysis), patch.object(wi, "generate_pages", return_value=generation):
             log_entries = wi.ingest_file(None, "model", src, self.wiki_dir)
 
-        self.assertTrue(any("created entities/gavel-thuldrin-kreed.md" in e for e in log_entries))
-        self.assertTrue(any("created concepts/blackscour-taint.md" in e for e in log_entries))
-        entity_text = (self.wiki_dir / "entities" / "gavel-thuldrin-kreed.md").read_text(encoding="utf-8")
+        self.assertTrue(any("created entities/Gavel Thuldrin Kreed.md" in e for e in log_entries))
+        self.assertTrue(any("created concepts/Blackscour Taint.md" in e for e in log_entries))
+        entity_text = (self.wiki_dir / "entities" / "Gavel Thuldrin Kreed.md").read_text(encoding="utf-8")
         self.assertIn("category: npc", entity_text)
 
     def test_second_ingest_with_is_existing_reuses_same_page_not_a_duplicate(self):
@@ -146,7 +160,7 @@ class TestIngestFileWithMockedLLM(WikiTestCase):
         with patch.object(wi, "analyze_source", return_value=second_analysis), patch.object(wi, "generate_pages", return_value=second_generation):
             log_entries = wi.ingest_file(None, "model", doc2, self.wiki_dir)
 
-        self.assertTrue(any("merged into entities/gavel-thuldrin-kreed.md" in e for e in log_entries))
+        self.assertTrue(any("merged into entities/Gavel Thuldrin Kreed.md" in e for e in log_entries))
         entity_files = list((self.wiki_dir / "entities").glob("*.md"))
         self.assertEqual(len(entity_files), 1)  # still just one page, not duplicated
         self.assertIn("Updated body with more info.", entity_files[0].read_text(encoding="utf-8"))
@@ -204,9 +218,9 @@ class TestIngestFileWithMockedLLM(WikiTestCase):
         with patch.object(wi, "analyze_source", return_value=analysis), patch.object(wi, "generate_pages", return_value=generation):
             log_entries = wi.ingest_file(None, "model", src, self.wiki_dir)
 
-        self.assertTrue(any("created entities/someone.md" in e for e in log_entries))
+        self.assertTrue(any("created entities/Someone.md" in e for e in log_entries))
         self.assertTrue(any("omitted concept_pages" in e for e in log_entries))
-        self.assertTrue((self.wiki_dir / "entities" / "someone.md").exists())
+        self.assertTrue((self.wiki_dir / "entities" / "Someone.md").exists())
 
     def test_malformed_entity_entry_is_skipped_not_fatal(self):
         analysis = make_analysis()
