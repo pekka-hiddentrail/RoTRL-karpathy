@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Tests for pdf_asset_extraction.py. Run with:  python tests/test_pdf_asset_extraction.py
+Tests for extract_assets.py. Run with:  python tests/test_extract_assets.py
 
-Builds a small synthetic PDF (via pymupdf directly, no external fixture files)
-so tests don't depend on anything in the gitignored source/ directory.
+Builds small synthetic fixtures (via pymupdf/python-docx directly, no external
+fixture files) so tests don't depend on anything in the gitignored source/ dir.
 """
 import io
 import random
@@ -15,11 +15,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import docx
 import fitz
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import pdf_asset_extraction as ptm
+import extract_assets as ptm
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -66,11 +67,32 @@ def make_synthetic_pdf(pdf_path, border_png, art_pngs):
     doc.close()
 
 
+def make_synthetic_docx(docx_path, picture_path=None):
+    document = docx.Document()
+    document.add_heading("Chapter One", level=1)
+    document.add_paragraph("This is the first paragraph of body text.")
+    document.add_heading("A Subsection", level=2)
+    document.add_paragraph("More body text follows here.")
+    if picture_path:
+        document.add_picture(str(picture_path))
+    document.save(str(docx_path))
+
+
 class TestPureFunctions(unittest.TestCase):
     def test_slugify(self):
         self.assertEqual(ptm.slugify("Sandpoint, LIGHT of the Lost Coast"), "sandpoint-light-of-the-lost-coast")
         self.assertEqual(ptm.slugify("   "), "untitled")
         self.assertEqual(ptm.slugify("a__b--c"), "a-b-c")
+
+    def test_source_slug_disambiguates_same_stem_different_extension(self):
+        # regression: Kobolds.docx and Kobolds.jpg used to both slug to
+        # "kobolds", so one source's output silently clobbered the other's
+        docx_slug = ptm.source_slug(Path("source/Kobolds.docx"))
+        jpg_slug = ptm.source_slug(Path("source/Kobolds.jpg"))
+        txt_slug = ptm.source_slug(Path("source/Kobolds.txt"))
+        self.assertNotEqual(docx_slug, jpg_slug)
+        self.assertNotEqual(docx_slug, txt_slug)
+        self.assertNotEqual(jpg_slug, txt_slug)
 
     def test_clean_markdown_strips_html_and_collapses_blank_lines(self):
         raw = "**d%**<br>01-52|**Rumor**<br>text<u>underlined</u>\n\n\n\n\nnext para"
@@ -336,7 +358,7 @@ class TestEndToEnd(unittest.TestCase):
         doc.save(str(pdf_path))
         doc.close()
 
-        ptm.process_pdf(pdf_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
+        ptm.process_source(pdf_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
 
         self.assertEqual(list(self.images_dir.glob("*")), [])
 
@@ -350,12 +372,12 @@ class TestEndToEnd(unittest.TestCase):
         doc.save(str(pdf_path))
         doc.close()
 
-        ptm.process_pdf(pdf_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
+        ptm.process_source(pdf_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
 
         self.assertEqual(list(self.images_dir.glob("*")), [])
 
     def test_md_only_mode_has_no_images_and_no_placeholders(self):
-        ptm.process_pdf(self.pdf_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="md")
+        ptm.process_source(self.pdf_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="md")
 
         self.assertEqual(list(self.images_dir.glob("*")), [])
         chunks = list(self.md_dir.glob("*.md"))
@@ -365,7 +387,7 @@ class TestEndToEnd(unittest.TestCase):
         self.assertIn("Page 1 heading", text)
 
     def test_both_mode_dedupes_images_and_adds_placeholders_only_for_kept_ones(self):
-        ptm.process_pdf(self.pdf_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
+        ptm.process_source(self.pdf_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
 
         kept = sorted(p.name for p in self.images_dir.glob("*"))
         self.assertEqual(len(kept), 2)  # border dropped (4 pages > MAX_DECORATIVE_REUSE), art1/art2 kept
@@ -376,10 +398,10 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(chunk_text.count("![]("), 2)  # no leftover ref to the dropped border
 
     def test_rerun_is_idempotent(self):
-        ptm.process_pdf(self.pdf_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
+        ptm.process_source(self.pdf_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
         first_images = sorted(p.name for p in self.images_dir.glob("*"))
 
-        ptm.process_pdf(self.pdf_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
+        ptm.process_source(self.pdf_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
         second_images = sorted(p.name for p in self.images_dir.glob("*"))
 
         self.assertEqual(first_images, second_images)
@@ -387,12 +409,180 @@ class TestEndToEnd(unittest.TestCase):
 
     def test_cli_with_explicit_mode_does_not_block_on_input(self):
         result = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "pdf_asset_extraction.py"), str(self.source_dir),
+            [sys.executable, str(REPO_ROOT / "extract_assets.py"), str(self.source_dir),
              "--out-dir", str(self.out_dir), "--mode", "md"],
             capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(list(self.md_dir.glob("*.md")))
+
+
+class TestPictureSource(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.md_dir = self.tmp / "md"
+        self.images_dir = self.tmp / "images"
+        self.staging_root = self.tmp / ".staging"
+        for d in (self.md_dir, self.images_dir, self.staging_root):
+            d.mkdir(parents=True)
+
+    def test_picture_source_kept_and_referenced_in_both_mode(self):
+        picture = self.tmp / "photo.png"
+        make_image(picture, base_color=(220, 180, 40))
+
+        ptm.process_source(picture, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
+
+        kept = list(self.images_dir.glob("*"))
+        self.assertEqual(len(kept), 1)
+        chunk_text = next(self.md_dir.glob("*.md")).read_text(encoding="utf-8")
+        self.assertIn(f"![](../images/{kept[0].name})", chunk_text)
+
+    def test_small_picture_source_produces_nothing(self):
+        picture = self.tmp / "tiny.png"
+        make_image(picture, base_color=(220, 180, 40), size=(100, 100))
+
+        ptm.process_source(picture, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
+
+        self.assertEqual(list(self.images_dir.glob("*")), [])
+        self.assertEqual(list(self.md_dir.glob("*.md")), [])
+
+    def test_picture_source_in_md_only_mode_produces_nothing(self):
+        picture = self.tmp / "photo.png"
+        make_image(picture, base_color=(220, 180, 40))
+
+        ptm.process_source(picture, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="md")
+
+        self.assertEqual(list(self.images_dir.glob("*")), [])
+        self.assertEqual(list(self.md_dir.glob("*.md")), [])  # a picture has no text of its own
+
+
+class TestDocxSource(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.md_dir = self.tmp / "md"
+        self.images_dir = self.tmp / "images"
+        self.staging_root = self.tmp / ".staging"
+        for d in (self.md_dir, self.images_dir, self.staging_root):
+            d.mkdir(parents=True)
+
+    def test_docx_headings_and_text_extracted(self):
+        docx_path = self.tmp / "report.docx"
+        make_synthetic_docx(docx_path)
+
+        ptm.process_source(docx_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="md")
+
+        text = next(self.md_dir.glob("*.md")).read_text(encoding="utf-8")
+        self.assertIn("# Chapter One", text)
+        self.assertIn("## A Subsection", text)
+        self.assertIn("This is the first paragraph of body text.", text)
+
+    def test_docx_embedded_image_extracted_and_referenced(self):
+        picture = self.tmp / "figure.png"
+        make_image(picture, base_color=(220, 180, 40))
+        docx_path = self.tmp / "report.docx"
+        make_synthetic_docx(docx_path, picture_path=picture)
+
+        ptm.process_source(docx_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="both")
+
+        kept = list(self.images_dir.glob("*"))
+        self.assertEqual(len(kept), 1)
+        text = next(self.md_dir.glob("*.md")).read_text(encoding="utf-8")
+        self.assertIn(f"![](../images/{kept[0].name})", text)
+
+    def test_docx_in_md_only_mode_has_no_image_placeholder(self):
+        picture = self.tmp / "figure.png"
+        make_image(picture, base_color=(220, 180, 40))
+        docx_path = self.tmp / "report.docx"
+        make_synthetic_docx(docx_path, picture_path=picture)
+
+        ptm.process_source(docx_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="md")
+
+        self.assertEqual(list(self.images_dir.glob("*")), [])
+        text = next(self.md_dir.glob("*.md")).read_text(encoding="utf-8")
+        self.assertNotIn("![](", text)
+        self.assertIn("This is the first paragraph of body text.", text)
+
+
+class TestTextSource(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.md_dir = self.tmp / "md"
+        self.images_dir = self.tmp / "images"
+        self.staging_root = self.tmp / ".staging"
+        for d in (self.md_dir, self.images_dir, self.staging_root):
+            d.mkdir(parents=True)
+
+    def test_txt_source_passes_through(self):
+        txt_path = self.tmp / "notes.txt"
+        txt_path.write_text("First paragraph.\n\nSecond paragraph.", encoding="utf-8")
+
+        ptm.process_source(txt_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="md")
+
+        text = next(self.md_dir.glob("*.md")).read_text(encoding="utf-8")
+        self.assertIn("First paragraph.", text)
+        self.assertIn("Second paragraph.", text)
+
+    def test_md_source_passes_through(self):
+        md_path = self.tmp / "notes.md"
+        md_path.write_text("# A heading\n\nSome body text.", encoding="utf-8")
+
+        ptm.process_source(md_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="md")
+
+        text = next(self.md_dir.glob("*.md")).read_text(encoding="utf-8")
+        self.assertIn("# A heading", text)
+        self.assertIn("Some body text.", text)
+
+    def test_large_text_source_is_split_into_multiple_chunks(self):
+        txt_path = self.tmp / "big.txt"
+        paragraphs = [f"Paragraph number {i} with some filler words to add length." for i in range(2000)]
+        txt_path.write_text("\n\n".join(paragraphs), encoding="utf-8")
+
+        ptm.process_source(txt_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="md")
+
+        chunks = list(self.md_dir.glob("*.md"))
+        self.assertGreater(len(chunks), 1)
+
+    def test_same_stem_different_extension_sources_do_not_clobber_each_other(self):
+        # regression: Kobolds.docx and Kobolds.jpg used to collide on output
+        # filenames since the slug was derived from the stem only
+        docx_path = self.tmp / "Kobolds.docx"
+        make_synthetic_docx(docx_path)
+        txt_path = self.tmp / "Kobolds.txt"
+        txt_path.write_text("Plain text content about kobolds.", encoding="utf-8")
+
+        ptm.process_source(docx_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="md")
+        ptm.process_source(txt_path, self.md_dir, self.images_dir, self.staging_root, pages_per_chunk=4, mode="md")
+
+        chunks = {p.name: p.read_text(encoding="utf-8") for p in self.md_dir.glob("*.md")}
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(any("This is the first paragraph of body text." in t for t in chunks.values()))
+        self.assertTrue(any("Plain text content about kobolds." in t for t in chunks.values()))
+
+
+class TestSkippedOnFailure(unittest.TestCase):
+    def test_a_broken_source_is_skipped_without_aborting_the_run(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        source_dir = tmp / "source"
+        source_dir.mkdir()
+        (source_dir / "broken.pdf").write_bytes(b"not actually a pdf")
+        (source_dir / "good.txt").write_text("Real content that should survive.", encoding="utf-8")
+
+        out_dir = tmp / "assets"
+        result = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "extract_assets.py"), str(source_dir), "--out-dir", str(out_dir), "--mode", "md"],
+            capture_output=True, text=True, timeout=60,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((out_dir / "skipped" / "broken.pdf").exists())
+        self.assertTrue((source_dir / "broken.pdf").exists())  # original left untouched
+        md_files = list((out_dir / "md").glob("*.md"))
+        self.assertEqual(len(md_files), 1)
+        self.assertIn("Real content that should survive.", md_files[0].read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
