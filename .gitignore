@@ -1,5 +1,6 @@
 source/*
 assets/*
+wiki/*
 
 .env
 __pycache__/
