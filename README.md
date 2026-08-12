@@ -6,11 +6,17 @@ with cross-references and a source page per input file.
 
 Two LLM calls per source file:
 
-1. **analyze** - extract entities/concepts, flag relations to what's already in the wiki
-2. **generate** - write (or merge into) the actual markdown pages
+1. **analyze** - extract entities/concepts and resolve each one against the wiki's existing
+   page titles. If something already has a page - even under a slightly different name or
+   spelling - the model must reuse that exact existing title, so it merges instead of
+   drifting into a duplicate page.
+2. **generate** - write (or merge into) the actual markdown pages, guided by a lightweight
+   per-category style guide (suggested section headings, not an enforced schema) so pages
+   look consistent without being rigid.
 
-Everything else - the index, the log, page overwrite/merge bookkeeping - is done in plain
-Python, not by the model.
+Everything else - the index (grouped by category, not just one flat entity list), the log
+(records whether an entity was newly created or merged into an existing page), broken-wikilink
+detection, and page overwrite/merge bookkeeping - is done in plain Python, not by the model.
 
 ## Usage
 
@@ -78,28 +84,40 @@ assets/
   images/<slug>_pXXX_NN.png # extracted images, decorative/duplicate ones filtered out
   skipped/               # sources that failed to extract, copied here for inspection
 wiki/
-  index.md          # deterministically regenerated every run
-  log.md            # append-only run history
+  index.md          # deterministically regenerated every run - entities grouped by category
+  log.md            # append-only run history (created vs merged, broken links)
   sources/*.md      # one page per ingested file
-  entities/*.md      # people, orgs, products, ...
+  entities/*.md      # people, places, creatures, items, orgs, ... - see category below
   concepts/*.md      # theories, methods, techniques
 ```
 
-Each wiki page has YAML frontmatter (`type`, `title`, `sources`, `updated`) and uses `[[Title]]`
-wikilinks (Obsidian-compatible) to cross-reference other pages.
+Each wiki page has YAML frontmatter (`type`, `title`, `sources`, `updated`, and - for
+entities - `category`, a free-text classification like `npc`, `location`, or `item` that the
+model assigns and the index groups by) and uses `[[Title]]` wikilinks (Obsidian-compatible) to
+cross-reference other pages. After each run, every `[[Title]]` reference is checked against
+actual page titles; anything that doesn't resolve is logged in `log.md` as `BROKEN LINK` rather
+than silently left dangling or auto-stubbed.
 
 ## Tests
 
 ```
 python tests/test_extract_assets.py
+python tests/test_wiki_ingest.py
 ```
 
-Builds small synthetic fixtures on the fly (via `pymupdf`/`python-docx`, no external fixture files
-needed) covering: slugify/source-slug collision-safety, HTML-stripping/blank-line collapsing,
-mid-sentence paragraph-break repair, the minimum-size filter, transparency flattening, the
-perceptual and color-signature image-dedup logic, multi-column detection, the mode prompt, each
-source type (PDF/picture/docx/txt/md), the skipped-on-failure behavior, and end-to-end runs
-including idempotent re-runs.
+`test_extract_assets.py` builds small synthetic fixtures on the fly (via `pymupdf`/`python-docx`,
+no external fixture files needed) covering: slugify/source-slug collision-safety,
+HTML-stripping/blank-line collapsing, mid-sentence paragraph-break repair, the minimum-size
+filter, transparency flattening, the perceptual and color-signature image-dedup logic,
+multi-column detection, the mode prompt, each source type (PDF/picture/docx/txt/md), the
+skipped-on-failure behavior, and end-to-end runs including idempotent re-runs.
+
+`test_wiki_ingest.py` monkeypatches the two LLM calls to canned responses (no API key needed)
+and covers the entire deterministic path: frontmatter round-tripping, category-grouped index
+output, broken-link detection, and dedup bookkeeping - including the exact "same entity, reused
+existing title" merge scenario the analyze step is meant to produce. It cannot verify real model
+behavior (does the model actually reuse exact titles reliably in practice?) - no
+`ANTHROPIC_API_KEY` has been available in this project's dev environment to run that check.
 
 ## Options
 

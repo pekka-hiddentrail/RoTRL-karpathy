@@ -3,11 +3,15 @@
 karpathy-wiki-ingest: point at a directory of files, get back a linked wiki.
 
 For each source file, two LLM calls build the wiki incrementally:
-  1. analyze  - extract entities/concepts, note links to what's already there
+  1. analyze  - extract entities/concepts, resolve them against existing pages
+                (reusing an exact existing title when something already has a
+                page, instead of drifting to a slightly different name), and
+                note links to what's already there
   2. generate - write (or update) the actual wiki pages, given that analysis
 
-Everything deterministic (the index, the log) is computed in code, not by
-the model - the model only does the part that actually requires judgment.
+Everything deterministic (the index, the log, dedup bookkeeping, broken-link
+checking) is computed in code, not by the model - the model only does the
+part that actually requires judgment.
 
 Usage:
     export ANTHROPIC_API_KEY=...
@@ -23,7 +27,16 @@ import anthropic
 
 DEFAULT_MODEL = "claude-sonnet-5"
 DEFAULT_EXTENSIONS = {".md", ".txt", ".py", ".js", ".ts", ".rst", ".org"}
-MAX_CHARS = 20000  # per-file content sent to the model
+MAX_CHARS = 100000  # per-file content sent to the model
+
+STYLE_GUIDE = """Suggested section headings by category - use judgment, skip whatever doesn't apply:
+- npc / person: Overview, Notable Facts, Relationships
+- location: Overview, Notable Features, Inhabitants
+- creature / monster: Overview, Abilities, Habitat
+- item: Overview, Powers, History
+- organization / faction: Overview, Goals, Notable Members
+- concept: Overview, Details
+Cross-reference other pages with inline [[wikilinks]] in prose - never a separate "See Also" list."""
 
 ANALYZE_TOOL = {
     "name": "record_analysis",
@@ -38,10 +51,30 @@ ANALYZE_TOOL = {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "name": {"type": "string"},
+                        "name": {
+                            "type": "string",
+                            "description": (
+                                "If this entity already has a page in the wiki - even under a slightly "
+                                "different name, spelling, or title - this MUST be that page's exact "
+                                "existing title, verbatim, so it merges instead of duplicating. "
+                                "Otherwise, a new title."
+                            ),
+                        },
                         "description": {"type": "string"},
+                        "category": {
+                            "type": "string",
+                            "description": (
+                                "A short free-text classification, e.g. 'npc', 'location', 'creature', "
+                                "'item', 'organization', 'person', 'event'. Reuse a category already "
+                                "used elsewhere in the wiki when this entity fits it."
+                            ),
+                        },
+                        "is_existing": {
+                            "type": "boolean",
+                            "description": "True if this entity already has a page in the wiki (name above is that page's exact existing title).",
+                        },
                     },
-                    "required": ["name", "description"],
+                    "required": ["name", "description", "category", "is_existing"],
                 },
             },
             "concepts": {
@@ -50,10 +83,21 @@ ANALYZE_TOOL = {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "name": {"type": "string"},
+                        "name": {
+                            "type": "string",
+                            "description": (
+                                "If this concept already has a page in the wiki - even under a slightly "
+                                "different name or title - this MUST be that page's exact existing "
+                                "title, verbatim. Otherwise, a new title."
+                            ),
+                        },
                         "description": {"type": "string"},
+                        "is_existing": {
+                            "type": "boolean",
+                            "description": "True if this concept already has a page in the wiki (name above is that page's exact existing title).",
+                        },
                     },
-                    "required": ["name", "description"],
+                    "required": ["name", "description", "is_existing"],
                 },
             },
             "related_existing_pages": {
@@ -131,39 +175,83 @@ def call_tool(client, model, system, user_content, tool):
     raise RuntimeError(f"model did not call {tool['name']}")
 
 
+def analyze_source(client, model, path, text, index_summary):
+    return call_tool(
+        client,
+        model,
+        system="You analyze source documents for a personal knowledge wiki. Be concise and concrete.",
+        user_content=(
+            f"Existing wiki pages:\n{index_summary}\n\n"
+            f"Source file: {path.name}\n---\n{text}\n---\n\n"
+            "Extract entities, concepts, and note any relation to existing pages."
+        ),
+        tool=ANALYZE_TOOL,
+    )
+
+
+def generate_pages(client, model, path, analysis, existing_context):
+    return call_tool(
+        client,
+        model,
+        system=f"You write markdown wiki pages. Use [[Title]] wikilinks to cross-reference other pages. Be concise.\n\n{STYLE_GUIDE}",
+        user_content=(
+            f"Source file: {path.name}\n"
+            f"Analysis summary: {analysis.get('summary', '')}\n"
+            f"Entities to write/update: {[e.get('name') for e in analysis.get('entities', [])]}\n"
+            f"Concepts to write/update: {[c.get('name') for c in analysis.get('concepts', [])]}\n"
+            f"Related existing pages: {analysis.get('related_existing_pages', [])}\n\n"
+            + ("\n\n".join(existing_context) + "\n\n" if existing_context else "")
+            + "Write the source summary page and any entity/concept pages (merging with existing content shown above where applicable)."
+        ),
+        tool=GENERATE_TOOL,
+    )
+
+
+def parse_frontmatter(text):
+    """Return (fields_dict, body) - every key: value line in the frontmatter block."""
+    match = re.match(r"^---\n(.*?)\n---\n(.*)$", text, re.DOTALL)
+    if not match:
+        return {}, text
+    front, body = match.group(1), match.group(2)
+    fields = {}
+    for line in front.splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            fields[key.strip()] = value.strip()
+    return fields, body.lstrip("\n")
+
+
 def load_existing_pages(wiki_dir):
-    """slug -> {title, type, path, body} for every page currently in the wiki."""
+    """slug -> {title, type, category, path, body} for every page currently in the wiki."""
     pages = {}
     for type_name in ("entities", "concepts", "sources"):
         type_dir = wiki_dir / type_name
         if not type_dir.exists():
             continue
         for path in type_dir.glob("*.md"):
-            text = path.read_text(encoding="utf-8")
-            title, body = split_frontmatter(text)
-            pages[path.stem] = {"title": title, "type": type_name, "path": path, "body": body}
+            fields, body = parse_frontmatter(path.read_text(encoding="utf-8"))
+            pages[path.stem] = {
+                "title": fields.get("title", ""),
+                "type": type_name,
+                "category": fields.get("category", ""),
+                "path": path,
+                "body": body,
+            }
     return pages
 
 
-def split_frontmatter(text):
-    """Return (title, body) - title pulled out of the frontmatter block."""
-    match = re.match(r"^---\n(.*?)\n---\n(.*)$", text, re.DOTALL)
-    if not match:
-        return "", text
-    front, body = match.group(1), match.group(2)
-    title_match = re.search(r"^title:\s*(.+)$", front, re.MULTILINE)
-    return (title_match.group(1).strip() if title_match else ""), body.lstrip("\n")
+TYPE_SINGULAR = {"sources": "source", "entities": "entity", "concepts": "concept"}
 
 
-def write_page(wiki_dir, type_name, title, body, sources):
+def write_page(wiki_dir, type_name, title, body, sources, category=None):
     slug = slugify(title)
     type_dir = wiki_dir / type_name
     type_dir.mkdir(parents=True, exist_ok=True)
     path = type_dir / f"{slug}.md"
-    frontmatter = (
-        f"---\n"
-        f"type: {type_name.rstrip('s')}\n"
-        f"title: {title}\n"
+    frontmatter = f"---\ntype: {TYPE_SINGULAR.get(type_name, type_name)}\ntitle: {title}\n"
+    if category:
+        frontmatter += f"category: {category}\n"
+    frontmatter += (
         f"sources: {', '.join(sources)}\n"
         f"updated: {datetime.now(timezone.utc).isoformat(timespec='seconds')}\n"
         f"---\n\n"
@@ -173,19 +261,51 @@ def write_page(wiki_dir, type_name, title, body, sources):
 
 
 def rebuild_index(wiki_dir):
+    pages = load_existing_pages(wiki_dir)
     lines = ["# Index\n"]
-    for type_name in ("sources", "entities", "concepts"):
-        type_dir = wiki_dir / type_name
-        if not type_dir.exists():
-            continue
-        paths = sorted(type_dir.glob("*.md"))
-        if not paths:
-            continue
-        lines.append(f"\n## {type_name.capitalize()}\n")
-        for path in paths:
-            title, _ = split_frontmatter(path.read_text(encoding="utf-8"))
-            lines.append(f"- [[{title or path.stem}]]")
+
+    def section(title, items):
+        lines.append(f"\n## {title}\n")
+        for p in sorted(items, key=lambda p: p["title"] or p["path"].stem):
+            lines.append(f"- [[{p['title'] or p['path'].stem}]]")
+
+    sources = [p for p in pages.values() if p["type"] == "sources"]
+    if sources:
+        section("Sources", sources)
+
+    entities = [p for p in pages.values() if p["type"] == "entities"]
+    if entities:
+        lines.append("\n## Entities\n")
+        by_category = {}
+        for p in entities:
+            by_category.setdefault(p["category"] or "uncategorized", []).append(p)
+        for category in sorted(by_category):
+            lines.append(f"\n### {category.title()}\n")
+            for p in sorted(by_category[category], key=lambda p: p["title"] or p["path"].stem):
+                lines.append(f"- [[{p['title'] or p['path'].stem}]]")
+
+    concepts = [p for p in pages.values() if p["type"] == "concepts"]
+    if concepts:
+        section("Concepts", concepts)
+
     (wiki_dir / "index.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+WIKILINK = re.compile(r"\[\[([^\]|#]+)")
+
+
+def find_broken_links(wiki_dir):
+    """[[Title]] references that don't match any existing page title - visibility
+    only, logged for a human to fix; never auto-creates a stub page for them."""
+    pages = load_existing_pages(wiki_dir)
+    titles = {p["title"] for p in pages.values() if p["title"]}
+    broken = set()
+    for p in pages.values():
+        for match in WIKILINK.finditer(p["body"]):
+            target = match.group(1).strip()
+            if target and target not in titles:
+                broken.add(f"{p['type']}/{p['path'].stem}.md -> [[{target}]]")
+    return sorted(broken)
 
 
 def append_log(wiki_dir, entries):
@@ -203,24 +323,22 @@ def build_index_summary(pages):
 
 
 def ingest_file(client, model, path, wiki_dir):
+    """A model tool-call response can omit an array field entirely instead of
+    returning an empty list when it has nothing to report for it - despite
+    that field being marked required in the tool schema. Every read from
+    `analysis`/`generation` below uses .get() with a sensible default so one
+    file's incomplete response can't crash the whole run; anywhere that
+    happens is still surfaced as a NOTE in the log, not silently swallowed."""
     text = path.read_text(encoding="utf-8", errors="ignore")[:MAX_CHARS]
     pages = load_existing_pages(wiki_dir)
     index_summary = build_index_summary(pages)
 
-    analysis = call_tool(
-        client,
-        model,
-        system="You analyze source documents for a personal knowledge wiki. Be concise and concrete.",
-        user_content=(
-            f"Existing wiki pages:\n{index_summary}\n\n"
-            f"Source file: {path.name}\n---\n{text}\n---\n\n"
-            "Extract entities, concepts, and note any relation to existing pages."
-        ),
-        tool=ANALYZE_TOOL,
-    )
+    analysis = analyze_source(client, model, path, text, index_summary)
+    entities = [e for e in analysis.get("entities", []) if e.get("name")]
+    concepts = [c for c in analysis.get("concepts", []) if c.get("name")]
 
     existing_context = []
-    for kind, items in (("entities", analysis["entities"]), ("concepts", analysis["concepts"])):
+    for kind, items in (("entities", entities), ("concepts", concepts)):
         for item in items:
             slug = slugify(item["name"])
             existing = pages.get(slug)
@@ -229,31 +347,36 @@ def ingest_file(client, model, path, wiki_dir):
                     f"[existing {kind[:-1]} page \"{existing['title']}\"]:\n{existing['body']}"
                 )
 
-    generation = call_tool(
-        client,
-        model,
-        system="You write markdown wiki pages. Use [[Title]] wikilinks to cross-reference other pages. Be concise.",
-        user_content=(
-            f"Source file: {path.name}\n"
-            f"Analysis summary: {analysis['summary']}\n"
-            f"Entities to write/update: {[e['name'] for e in analysis['entities']]}\n"
-            f"Concepts to write/update: {[c['name'] for c in analysis['concepts']]}\n"
-            f"Related existing pages: {analysis['related_existing_pages']}\n\n"
-            + ("\n\n".join(existing_context) + "\n\n" if existing_context else "")
-            + "Write the source summary page and any entity/concept pages (merging with existing content shown above where applicable)."
-        ),
-        tool=GENERATE_TOOL,
-    )
+    generation = generate_pages(client, model, path, analysis, existing_context)
 
-    source_slug = write_page(wiki_dir, "sources", path.name, generation["source_page"], [str(path)])
+    category_by_name = {e["name"]: e.get("category") for e in entities}
+    is_existing_by_name = {item["name"]: item.get("is_existing", False) for item in entities + concepts}
+
+    source_slug = write_page(wiki_dir, "sources", path.name, generation.get("source_page", ""), [str(path)])
     log_entries = [f"processed `{path}` -> sources/{source_slug}.md"]
-    for entity in generation["entity_pages"]:
-        slug = write_page(wiki_dir, "entities", entity["title"], entity["content"], [str(path)])
-        log_entries.append(f"entities/{slug}.md updated from `{path}`")
-    for concept in generation["concept_pages"]:
+
+    omitted = [f for f in ("source_page", "entity_pages", "concept_pages") if f not in generation]
+    if omitted:
+        log_entries.append(f"NOTE: model response for `{path}` omitted {', '.join(omitted)} - treated as empty")
+
+    for entity in generation.get("entity_pages", []):
+        if not entity.get("title") or not entity.get("content"):
+            log_entries.append(f"NOTE: skipped a malformed entity_pages entry from `{path}`: {entity!r}")
+            continue
+        slug = write_page(
+            wiki_dir, "entities", entity["title"], entity["content"], [str(path)],
+            category=category_by_name.get(entity["title"]),
+        )
+        verb = "merged into" if is_existing_by_name.get(entity["title"]) else "created"
+        log_entries.append(f"{verb} entities/{slug}.md from `{path}`")
+    for concept in generation.get("concept_pages", []):
+        if not concept.get("title") or not concept.get("content"):
+            log_entries.append(f"NOTE: skipped a malformed concept_pages entry from `{path}`: {concept!r}")
+            continue
         slug = write_page(wiki_dir, "concepts", concept["title"], concept["content"], [str(path)])
-        log_entries.append(f"concepts/{slug}.md updated from `{path}`")
-    if analysis["review_notes"]:
+        verb = "merged into" if is_existing_by_name.get(concept["title"]) else "created"
+        log_entries.append(f"{verb} concepts/{slug}.md from `{path}`")
+    if analysis.get("review_notes"):
         log_entries.append(f"REVIEW: {analysis['review_notes']}")
     return log_entries
 
@@ -291,6 +414,7 @@ def main():
             all_log_entries.append(f"FAILED `{path}`: {e}")
 
     rebuild_index(args.wiki_dir)
+    all_log_entries.extend(f"BROKEN LINK: {entry}" for entry in find_broken_links(args.wiki_dir))
     append_log(args.wiki_dir, all_log_entries)
     print(f"done - wiki written to {args.wiki_dir}")
 
