@@ -1,5 +1,5 @@
-source/
-assets/
+source/*
+assets/*
 
 .env
 __pycache__/
