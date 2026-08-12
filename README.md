@@ -44,12 +44,16 @@ that order:
    differently - down to just the largest copy. Two independent similarity checks feed
    this: a spatial perceptual hash for near-identical framing, and a color-signature
    check (mean + variance per channel) that catches textures cropped/panned differently,
-   which defeats the spatial hash. Survivors land in `assets/images/`.
+   which defeats the spatial hash. "Cutout" character art with a transparency soft mask
+   is composited onto white (rather than leaving whatever filler color - often black -
+   the opaque base layer used underneath the mask). Survivors land in `assets/images/`.
 2. **markdown** - extract page text and chunk it. A page only gets an `![]()` placeholder for
    images that actually exist in `assets/images/` for that page. If the images step wasn't run,
    the markdown comes out with no image references at all - it never invents a placeholder for
    an image that isn't there. Also rejoins mid-sentence line breaks that `pymupdf4llm` sometimes
-   misreads as paragraph breaks (see `fix_broken_paragraphs`).
+   misreads as paragraph breaks (see `fix_broken_paragraphs`), and re-extracts multi-column pages
+   one column at a time when `pymupdf4llm`'s own layout engine would otherwise interleave text
+   from adjacent columns (see `detect_columns`).
 
 `--mode md` skips step 1 entirely. `--mode both` runs both, in order.
 

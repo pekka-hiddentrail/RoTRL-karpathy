@@ -5,6 +5,7 @@ Tests for pdf_asset_extraction.py. Run with:  python tests/test_pdf_asset_extrac
 Builds a small synthetic PDF (via pymupdf directly, no external fixture files)
 so tests don't depend on anything in the gitignored source/ directory.
 """
+import io
 import random
 import shutil
 import subprocess
@@ -131,6 +132,60 @@ class TestPureFunctions(unittest.TestCase):
         self.assertNotIn("**25**", cleaned)
 
 
+class TestTransparency(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_transparent_cutout_composites_onto_white_not_black(self):
+        # PDF "cutout" art is usually a base image + a separate soft mask for
+        # transparency - the base layer's "hidden" pixels are often filled
+        # with black, which is what used to show through once the mask was
+        # dropped by extract_image() instead of applied.
+        rgba = Image.new("RGBA", (300, 300), (0, 0, 0, 0))
+        pixels = rgba.load()
+        for x in range(300):
+            for y in range(300):
+                pixels[x, y] = (200, 30, 30, 255) if (100 <= x < 200 and 100 <= y < 200) else (0, 0, 0, 0)
+        png_path = self.tmp / "cutout.png"
+        rgba.save(png_path)
+
+        pdf_path = self.tmp / "cutout.pdf"
+        doc = fitz.open()
+        page = doc.new_page(width=300, height=300)
+        page.insert_image(fitz.Rect(0, 0, 300, 300), filename=str(png_path))
+        doc.save(str(pdf_path))
+        doc.close()
+
+        doc = fitz.open(str(pdf_path))
+        xref = doc[0].get_images()[0][0]
+        info = doc.extract_image(xref)
+        self.assertIsNotNone(info.get("smask"))  # sanity check the test setup itself
+
+        image_bytes, ext = ptm.composite_onto_white(doc, xref, info)
+        result = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        self.assertEqual(ext, "png")
+        self.assertEqual(result.getpixel((10, 10)), (255, 255, 255))  # was transparent+black -> now white
+        self.assertEqual(result.getpixel((150, 150)), (200, 30, 30))  # the actual art is untouched
+
+    def test_image_without_mask_is_returned_unchanged(self):
+        opaque = self.tmp / "opaque.png"
+        Image.new("RGB", (250, 250), (10, 20, 30)).save(opaque)
+        pdf_path = self.tmp / "opaque.pdf"
+        doc = fitz.open()
+        page = doc.new_page(width=250, height=250)
+        page.insert_image(fitz.Rect(0, 0, 250, 250), filename=str(opaque))
+        doc.save(str(pdf_path))
+        doc.close()
+
+        doc = fitz.open(str(pdf_path))
+        xref = doc[0].get_images()[0][0]
+        info = doc.extract_image(xref)
+        image_bytes, ext = ptm.composite_onto_white(doc, xref, info)
+        self.assertEqual(image_bytes, info["image"])
+        self.assertEqual(ext, info["ext"])
+
+
 class TestImageDedup(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -215,6 +270,35 @@ class TestChooseMode(unittest.TestCase):
             self.assertEqual(ptm.choose_mode(None), "md")
         with patch("builtins.input", return_value=""):
             self.assertEqual(ptm.choose_mode(None), "md")
+
+
+class TestColumnDetection(unittest.TestCase):
+    def make_page(self, width=600, height=800):
+        doc = fitz.open()
+        self.addCleanup(doc.close)
+        return doc.new_page(width=width, height=height)
+
+    def test_single_column_page_is_not_flagged(self):
+        page = self.make_page()
+        page.insert_textbox(fitz.Rect(50, 50, 550, 700), "Body text. " * 200, fontsize=10)
+        self.assertIsNone(ptm.detect_columns(page))
+
+    def test_genuine_side_by_side_columns_are_detected(self):
+        page = self.make_page()
+        page.insert_textbox(fitz.Rect(50, 50, 280, 700), "Left column text. " * 100, fontsize=10)
+        page.insert_textbox(fitz.Rect(320, 50, 550, 700), "Right column text. " * 100, fontsize=10)
+        columns = ptm.detect_columns(page)
+        self.assertEqual(len(columns), 2)
+
+    def test_narrow_centered_block_with_unrelated_footer_is_not_columns(self):
+        # regression: a narrow, merely-centered block (e.g. a credits list)
+        # plus an unrelated small footer note in a page corner used to be
+        # misread as two side-by-side columns, since both are "narrow" by
+        # width alone - they don't co-occur vertically, so aren't real columns
+        page = self.make_page()
+        page.insert_textbox(fitz.Rect(150, 50, 450, 400), "Credits list text. " * 40, fontsize=10)
+        page.insert_textbox(fitz.Rect(400, 700, 550, 750), "Publisher address footer.", fontsize=8)
+        self.assertIsNone(ptm.detect_columns(page))
 
 
 class TestEndToEnd(unittest.TestCase):

@@ -32,9 +32,11 @@ Usage:
     python pdf_asset_extraction.py ./source --mode both   # skip the prompt
 """
 import argparse
+import io
 import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import fitz
@@ -178,6 +180,30 @@ def clean_markdown(text):
     return text
 
 
+def composite_onto_white(doc, xref, info):
+    """PDF "cutout" character art is usually a base image plus a separate soft
+    mask (alpha channel) for transparency. extract_image() only returns the
+    opaque base layer - the pixels the mask would normally hide are often
+    filled with black in that base layer, which is what shows through once
+    the mask is dropped. Actually apply the mask and composite onto white,
+    instead of leaving whatever filler color the base layer happened to use."""
+    smask_xref = info.get("smask")
+    if not smask_xref:
+        return info["image"], info["ext"]
+
+    base = Image.open(io.BytesIO(info["image"])).convert("RGBA")
+    mask = Image.open(io.BytesIO(doc.extract_image(smask_xref)["image"])).convert("L")
+    if mask.size != base.size:
+        mask = mask.resize(base.size, Image.LANCZOS)
+    base.putalpha(mask)
+
+    white_bg = Image.new("RGB", base.size, (255, 255, 255))
+    white_bg.paste(base, mask=base.split()[-1])
+    buf = io.BytesIO()
+    white_bg.save(buf, format="PNG")
+    return buf.getvalue(), "png"
+
+
 def extract_images(pdf_path, images_dir, staging_dir):
     """Step 1: pull embedded images out of the PDF, drop tiny/decorative/duplicate
     ones, and save the rest as out_dir/images/<slug>_p<page>_<NN>.ext - independent
@@ -204,8 +230,9 @@ def extract_images(pdf_path, images_dir, staging_dir):
             info = doc.extract_image(xref)
             if info["width"] < MIN_IMAGE_DIMENSION or info["height"] < MIN_IMAGE_DIMENSION:
                 continue  # thumbnail/icon/border, not real art
-            path = staging_dir / f"{xref}.{info['ext']}"
-            path.write_bytes(info["image"])
+            image_bytes, ext = composite_onto_white(doc, xref, info)
+            path = staging_dir / f"{xref}.{ext}"
+            path.write_bytes(image_bytes)
             xref_path[xref] = path
             xref_pages[xref] = {page.number + 1}
     doc.close()
@@ -238,11 +265,85 @@ def extract_images(pdf_path, images_dir, staging_dir):
     staging_dir.rmdir()
 
 
+MIN_COLUMN_GAP = 8  # pt; text bands with a gutter at least this wide count as separate columns
+MAX_COLUMN_BLOCK_WIDTH_FRACTION = 0.55  # blocks wider than this (relative to page width) are headers/full-width, not column content, and would blur band detection
+MIN_COLUMN_WIDTH = 60  # pt; a detected band narrower than this isn't a real column
+
+
+MIN_COLUMN_Y_OVERLAP = 100  # pt; bands must co-occur vertically by at least this much to count as side-by-side columns
+
+
+def detect_columns(page):
+    """Return a list of (x0, x1) crop boundaries if the page has a genuine
+    multi-column layout, else None.
+
+    pymupdf4llm's own layout engine can interleave text from adjacent columns
+    on pages with a sidebar box or 3-column layout - see the module docstring.
+    Physically cropping to one column at a time and extracting each separately
+    avoids that regardless of what's wrong with its column-detection heuristic."""
+    page_width = page.rect.width
+    blocks = [b for b in page.get_text("blocks") if b[6] == 0 and b[4].strip()]
+    narrow = sorted((b[0], b[2], b[1], b[3]) for b in blocks if (b[2] - b[0]) < MAX_COLUMN_BLOCK_WIDTH_FRACTION * page_width)
+    if not narrow:
+        return None
+
+    bands = [list(narrow[0])]  # [x0, x1, y0, y1]
+    for x0, x1, y0, y1 in narrow[1:]:
+        if x0 - bands[-1][1] <= MIN_COLUMN_GAP:
+            bands[-1][1] = max(bands[-1][1], x1)
+            bands[-1][2] = min(bands[-1][2], y0)
+            bands[-1][3] = max(bands[-1][3], y1)
+        else:
+            bands.append([x0, x1, y0, y1])
+    bands = [b for b in bands if b[1] - b[0] >= MIN_COLUMN_WIDTH]
+    if len(bands) < 2:
+        return None
+
+    # require genuine side-by-side content: a narrow but merely-centered single
+    # column (a credits list, a title) next to an unrelated footer note in a
+    # page corner would otherwise get misread as two columns - real columns
+    # co-occur vertically for a substantial stretch, footers/titles don't
+    def y_overlap(a, b):
+        return max(0, min(a[3], b[3]) - max(a[2], b[2]))
+
+    if not any(y_overlap(bands[i], bands[j]) >= MIN_COLUMN_Y_OVERLAP for i in range(len(bands)) for j in range(i + 1, len(bands))):
+        return None
+
+    # crop at the midpoint between bands, so nothing sitting in a gutter is dropped
+    boundaries = [0.0] + [(bands[i][1] + bands[i + 1][0]) / 2 for i in range(len(bands) - 1)] + [page_width]
+    return list(zip(boundaries[:-1], boundaries[1:]))
+
+
+def extract_multicolumn_page(doc, page_index, columns, tmp_dir):
+    """Re-extract one page column by column, concatenated left to right."""
+    page = doc[page_index]
+    parts = []
+    for i, (x0, x1) in enumerate(columns):
+        column_doc = fitz.open()
+        column_page = column_doc.new_page(width=x1 - x0, height=page.rect.height)
+        column_page.show_pdf_page(column_page.rect, doc, page_index, clip=fitz.Rect(x0, 0, x1, page.rect.height))
+        column_path = tmp_dir / f"col{i}.pdf"
+        column_doc.save(str(column_path))
+        column_doc.close()
+        parts.append(pymupdf4llm.to_markdown(str(column_path), show_progress=False))
+    return "\n\n".join(parts)
+
+
 def extract_markdown(pdf_path, md_dir, images_dir, pages_per_chunk, include_images):
     """Step 2: extract page text and chunk it. Only reference images that already
     exist in images_dir for a given page - never invents a placeholder."""
     slug = slugify(pdf_path.stem)
     pages = pymupdf4llm.to_markdown(str(pdf_path), page_chunks=True, show_progress=False)
+
+    doc = fitz.open(str(pdf_path))
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        for page in pages:
+            page_index = page["metadata"]["page_number"] - 1
+            columns = detect_columns(doc[page_index])
+            if columns:
+                page["text"] = extract_multicolumn_page(doc, page_index, columns, tmp_dir)
+    doc.close()
 
     for page in pages:
         text = page["text"]
