@@ -6,17 +6,20 @@ with cross-references and a source page per input file.
 
 Two LLM calls per source file:
 
-1. **analyze** - extract entities/concepts and resolve each one against the wiki's existing
-   page titles. If something already has a page - even under a slightly different name or
-   spelling - the model must reuse that exact existing title, so it merges instead of
-   drifting into a duplicate page.
+1. **analyze** - extract in-world entities/concepts (never the real-world publisher, credited
+   writers/artists, or product-line/catalog metadata - that's filtered out, not wiki content)
+   and resolve each one against the wiki's existing page titles. If something already has a
+   page - even under a slightly different name or spelling - the model must reuse that exact
+   existing title, so it merges instead of drifting into a duplicate page.
 2. **generate** - write (or merge into) the actual markdown pages, guided by a lightweight
-   per-category style guide (suggested section headings, not an enforced schema) so pages
-   look consistent without being rigid.
+   style guide that scales page depth to how much the source actually supports (a one-line
+   mention stays a sentence; a recurring major character gets a full page) rather than padding
+   every page out to the same fixed template.
 
-Everything else - the index (grouped by category, not just one flat entity list), the log
-(records whether an entity was newly created or merged into an existing page), broken-wikilink
-detection, and page overwrite/merge bookkeeping - is done in plain Python, not by the model.
+Everything else - the index (entities/concepts grouped by category; source pages are tracked
+but not listed there), the log (records whether an entity was newly created or merged into an
+existing page), broken-wikilink and title-collision detection, and page overwrite/merge
+bookkeeping - is done in plain Python, not by the model.
 
 ## Usage
 
@@ -84,22 +87,38 @@ assets/
   images/<slug>_pXXX_NN.png # extracted images, decorative/duplicate ones filtered out
   skipped/               # sources that failed to extract, copied here for inspection
 wiki/
-  index.md          # deterministically regenerated every run - entities grouped by category
+  index.md          # deterministically regenerated every run - entities/concepts grouped by category
   log.md            # append-only run history (created vs merged, broken links)
-  sources/*.md      # one page per ingested file
+  sources/*.md      # one page per ingested file - not listed on index.md, kept for provenance/dedup
   entities/*.md      # people, places, creatures, items, orgs, ... - see category below
-  concepts/*.md      # theories, methods, techniques
+  concepts/*.md      # setting-level lore, rules mechanics, in-world theories/legends
 ```
 
-Each wiki page has YAML frontmatter (`type`, `title`, `sources`, `updated`, and - for
-entities - `category`, a free-text classification like `npc`, `location`, or `item` that the
+Each wiki page has YAML frontmatter (`type`, `title`, `sources` - every source file that's
+contributed to the page, accumulated across merges rather than overwritten - `updated`, and -
+for entities - `category`, a free-text classification like `npc`, `location`, or `item` that the
 model assigns and the index groups by) and uses `[[Title]]` wikilinks (Obsidian-compatible) to
-cross-reference other pages. Files are named after their literal title (e.g. `Boss Teedum.md`),
-not a slug - Obsidian resolves `[[wikilinks]]` against the filename itself, and a slug's hyphens
-aren't the spaces they replaced, so `[[Boss Teedum]]` would otherwise never find `boss-teedum.md`.
+cross-reference other pages. Source pages get a `category` too - the source book/document they
+came from, read from the `<!-- source: ... -->` comment `extract_assets.py` stamps on each
+chunk - and a readable title instead of the cryptic chunk filename, though (unlike
+entities/concepts) they aren't surfaced on `index.md` at all - the index maps the wiki's actual
+content, not its ingestion history. Files are named after their literal title (e.g. `Boss
+Teedum.md`), not a slug - Obsidian resolves `[[wikilinks]]` against the filename itself, and a
+slug's hyphens aren't the spaces they replaced, so `[[Boss Teedum]]` would otherwise never find
+`boss-teedum.md`.
+
+Page length and structure scale to how much the source material actually supports - a
+one-line mention gets a sentence, a recurring major character gets a full multi-section page -
+rather than every page being padded out to the same fixed template. Real-world publishing/legal
+content in the source - the Open Game License text, writer/artist/editor credits, the publisher
+name, product-line/catalog identifiers - is filtered out at the analyze step and never becomes
+an entity, concept, or part of a page's content.
+
 After each run, every `[[Title]]` reference is checked against actual page titles; anything that
 doesn't resolve is logged in `log.md` as `BROKEN LINK` rather than silently left dangling or
-auto-stubbed.
+auto-stubbed. The same pass also checks for the same title existing under more than one page
+type (entity vs. concept, say) - a silent collision that would otherwise leave one page
+invisible to the index and to every future merge - and logs it as a `NOTE`.
 
 ## Tests
 

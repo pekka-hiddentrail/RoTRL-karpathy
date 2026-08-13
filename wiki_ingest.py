@@ -10,8 +10,8 @@ For each source file, two LLM calls build the wiki incrementally:
   2. generate - write (or update) the actual wiki pages, given that analysis
 
 Everything deterministic (the index, the log, dedup bookkeeping, broken-link
-checking) is computed in code, not by the model - the model only does the
-part that actually requires judgment.
+checking, cross-type title collision checking) is computed in code, not by
+the model - the model only does the part that actually requires judgment.
 
 Usage:
     export ANTHROPIC_API_KEY=...
@@ -29,25 +29,52 @@ DEFAULT_MODEL = "claude-sonnet-5"
 DEFAULT_EXTENSIONS = {".md", ".txt", ".py", ".js", ".ts", ".rst", ".org"}
 MAX_CHARS = 100000  # per-file content sent to the model
 
-STYLE_GUIDE = """Suggested section headings by category - use judgment, skip whatever doesn't apply:
-- npc / person: Overview, Notable Facts, Relationships
-- location: Overview, Notable Features, Inhabitants
-- creature / monster: Overview, Abilities, Habitat
-- item: Overview, Powers, History
-- organization / faction: Overview, Goals, Notable Members
-- concept: Overview, Details
+STYLE_GUIDE = """Page length and structure must scale to how much the source actually supports -
+never pad a page out to look complete:
+- mention (source gives one or two facts): a single short paragraph, no headings at all.
+- minor (a handful of concrete facts): an Overview paragraph, plus one more heading only if
+  there's a genuinely distinct cluster of facts for it.
+- major (recurring/central, rich material accumulated across sources): a full multi-section
+  page.
+
+Never add a heading whose content just restates the Overview in vaguer words, or that fills
+space with unsourced speculation ("may be", "possibly", "could suggest"). Omitting a heading is
+always better than padding it.
+
+Lead with whatever aspect the source actually emphasizes, not always a generic Overview - a
+source that's mostly a stat block leads with Abilities/Tactics; a location described mainly
+through the people in it leads with Inhabitants.
+
+When you do have enough material for extra headings, use these as a priority-ordered menu (add
+each one only if you have a concrete, source-grounded sentence for it) - npc/person: Overview,
+Notable Facts, Relationships; location: Overview, Notable Features, Inhabitants; creature/
+monster: Overview, Abilities, Habitat; item: Overview, Powers, History; organization/faction:
+Overview, Goals, Notable Members; concept: Overview, Details.
+
 Cross-reference other pages with inline [[wikilinks]] in prose - never a separate "See Also" list."""
+
+REAL_WORLD_PUBLISHING_NOTE = (
+    "Ignore real-world publishing/legal metadata entirely - it is not wiki content: the Open "
+    "Game License (OGL) text, writer/artist/cartographer/editor credits, the publisher's name "
+    "(e.g. 'Paizo Publishing', 'Paizo Inc.'), and product-line/catalog identifiers (e.g. "
+    "'PZO9001', issue numbers, 'Pathfinder Adventure Path'). None of that becomes an entity, a "
+    "concept, or a line in a summary - only the in-world campaign content does (its setting, "
+    "people, places, creatures, items, organizations, rules, and plot)."
+)
 
 ANALYZE_TOOL = {
     "name": "record_analysis",
-    "description": "Record the analysis of a source document before writing wiki pages.",
+    "description": f"Record the analysis of a source document before writing wiki pages. {REAL_WORLD_PUBLISHING_NOTE}",
     "input_schema": {
         "type": "object",
         "properties": {
-            "summary": {"type": "string", "description": "2-4 sentence summary of the source."},
+            "summary": {
+                "type": "string",
+                "description": "2-4 sentence summary of the source's in-world content. Skip real-world publishing/legal metadata (see above).",
+            },
             "entities": {
                 "type": "array",
-                "description": "People, organizations, products, or other named things worth their own page.",
+                "description": "In-world people, organizations, products, or other named things worth their own page - never the real-world publisher, credited writers/artists, or product line itself.",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -57,7 +84,10 @@ ANALYZE_TOOL = {
                                 "If this entity already has a page in the wiki - even under a slightly "
                                 "different name, spelling, or title - this MUST be that page's exact "
                                 "existing title, verbatim, so it merges instead of duplicating. "
-                                "Otherwise, a new title."
+                                "Otherwise, a new title. If a similarly-titled page already exists but "
+                                "covers a genuinely different subject, don't reuse its title - pick a "
+                                "clearly disambiguated one (e.g. add a location or context suffix) so "
+                                "the two don't collide."
                             ),
                         },
                         "description": {"type": "string"},
@@ -79,7 +109,18 @@ ANALYZE_TOOL = {
             },
             "concepts": {
                 "type": "array",
-                "description": "Theories, methods, or techniques worth their own page.",
+                "description": (
+                    "Setting-level lore, rules mechanics, in-world theories/legends, or themes "
+                    "that recur across multiple entities - worth their own page independent of "
+                    "any one entity or source. NOT for: a single encounter or room's description "
+                    "(put it on that location's entity page instead), one NPC's backstory, stat "
+                    "block, or tactics (put it on that NPC's entity page instead), or a scene-by-"
+                    "scene plot recap (that belongs in the source page's own summary, not a "
+                    "standalone concept). If the idea's natural home is already an existing "
+                    "entity page, attach it there instead of creating a new concept page, even if "
+                    "the source frames it as its own section. Also NOT for real-world publishing/"
+                    "legal metadata - see above."
+                ),
                 "items": {
                     "type": "object",
                     "properties": {
@@ -88,7 +129,9 @@ ANALYZE_TOOL = {
                             "description": (
                                 "If this concept already has a page in the wiki - even under a slightly "
                                 "different name or title - this MUST be that page's exact existing "
-                                "title, verbatim. Otherwise, a new title."
+                                "title, verbatim. Otherwise, a new title. If a similarly-titled page "
+                                "already exists but covers a genuinely different subject, don't reuse "
+                                "its title - pick a clearly disambiguated one instead of colliding."
                             ),
                         },
                         "description": {"type": "string"},
@@ -116,13 +159,13 @@ ANALYZE_TOOL = {
 
 GENERATE_TOOL = {
     "name": "record_pages",
-    "description": "Record the wiki page content to write for this source.",
+    "description": f"Record the wiki page content to write for this source. {REAL_WORLD_PUBLISHING_NOTE}",
     "input_schema": {
         "type": "object",
         "properties": {
             "source_page": {
                 "type": "string",
-                "description": "Markdown body (no frontmatter) summarizing this source file, with [[wikilink]] references to entity/concept pages.",
+                "description": "Markdown body (no frontmatter) summarizing this source file's in-world content, with [[wikilink]] references to entity/concept pages. Skip real-world publishing/legal metadata (see above) - if a chunk is entirely OGL/credits/product boilerplate with no in-world content, this can be a single sentence saying so.",
             },
             "entity_pages": {
                 "type": "array",
@@ -167,6 +210,22 @@ def safe_filename(title):
     return name or "untitled"
 
 
+SOURCE_LABEL = re.compile(r"^<!--\s*source:\s*(.+?)\s*-->")
+PAGE_RANGE = re.compile(r"_p(\d+)-p(\d+)$")
+
+
+def extract_source_label(text):
+    """extract_assets.py stamps the original document name as an HTML comment on
+    the first line of every markdown chunk it writes, e.g. "<!-- source: 008-057_
+    PZO9001 Burnt Offerings.pdf -->". Used to give source pages a readable title
+    and book grouping instead of the cryptic chunk filename. Returns None for
+    hand-authored files never run through extract_assets.py."""
+    match = SOURCE_LABEL.match(text)
+    if not match:
+        return None
+    return Path(match.group(1)).stem
+
+
 def call_tool(client, model, system, user_content, tool):
     response = client.messages.create(
         model=model,
@@ -186,7 +245,10 @@ def analyze_source(client, model, path, text, index_summary):
     return call_tool(
         client,
         model,
-        system="You analyze source documents for a personal knowledge wiki. Be concise and concrete.",
+        system=(
+            "You analyze source documents for a personal knowledge wiki. Be concise and "
+            "concrete. " + REAL_WORLD_PUBLISHING_NOTE
+        ),
         user_content=(
             f"Existing wiki pages:\n{index_summary}\n\n"
             f"Source file: {path.name}\n---\n{text}\n---\n\n"
@@ -196,16 +258,24 @@ def analyze_source(client, model, path, text, index_summary):
     )
 
 
-def generate_pages(client, model, path, analysis, existing_context):
+def generate_pages(client, model, path, text, analysis, existing_context):
+    entity_lines = [f"- {e.get('name')}: {e.get('description', '')}" for e in analysis.get("entities", [])]
+    concept_lines = [f"- {c.get('name')}: {c.get('description', '')}" for c in analysis.get("concepts", [])]
     return call_tool(
         client,
         model,
-        system=f"You write markdown wiki pages. Use [[Title]] wikilinks to cross-reference other pages. Be concise.\n\n{STYLE_GUIDE}",
+        system=(
+            "You write markdown wiki pages. Use [[Title]] wikilinks to cross-reference other "
+            "pages. Be concise. Ground every sentence in the source text or the analysis "
+            "descriptions below - never add detail from outside knowledge of the source "
+            "material, and never backfill brevity with speculation. " + REAL_WORLD_PUBLISHING_NOTE
+            + "\n\n" + STYLE_GUIDE
+        ),
         user_content=(
-            f"Source file: {path.name}\n"
+            f"Source file: {path.name}\n---\n{text}\n---\n\n"
             f"Analysis summary: {analysis.get('summary', '')}\n"
-            f"Entities to write/update: {[e.get('name') for e in analysis.get('entities', [])]}\n"
-            f"Concepts to write/update: {[c.get('name') for c in analysis.get('concepts', [])]}\n"
+            f"Entities to write/update:\n" + "\n".join(entity_lines) + "\n\n"
+            f"Concepts to write/update:\n" + "\n".join(concept_lines) + "\n\n"
             f"Related existing pages: {analysis.get('related_existing_pages', [])}\n\n"
             + ("\n\n".join(existing_context) + "\n\n" if existing_context else "")
             + "Write the source summary page and any entity/concept pages (merging with existing content shown above where applicable)."
@@ -259,11 +329,16 @@ def write_page(wiki_dir, type_name, title, body, sources, category=None):
     type_dir = wiki_dir / type_name
     type_dir.mkdir(parents=True, exist_ok=True)
     path = type_dir / f"{filename}.md"
+    prior_sources = []
+    if path.exists():
+        existing_fields, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+        prior_sources = [s.strip() for s in existing_fields.get("sources", "").split(",") if s.strip()]
+    merged_sources = list(dict.fromkeys(prior_sources + list(sources)))
     frontmatter = f"---\ntype: {TYPE_SINGULAR.get(type_name, type_name)}\ntitle: {title}\n"
     if category:
         frontmatter += f"category: {category}\n"
     frontmatter += (
-        f"sources: {', '.join(sources)}\n"
+        f"sources: {', '.join(merged_sources)}\n"
         f"updated: {datetime.now(timezone.utc).isoformat(timespec='seconds')}\n"
         f"---\n\n"
     )
@@ -272,28 +347,33 @@ def write_page(wiki_dir, type_name, title, body, sources, category=None):
 
 
 def rebuild_index(wiki_dir):
+    """Sources aren't listed here - source pages still exist on disk (for
+    provenance and dedup), just not surfaced on the index; the index is a map
+    of the wiki's actual content, not its ingestion history."""
     pages = load_existing_pages(wiki_dir)
     lines = ["# Index\n"]
 
+    def alpha_sort_key(p):
+        return p["title"] or p["path"].stem
+
     def section(title, items):
         lines.append(f"\n## {title}\n")
-        for p in sorted(items, key=lambda p: p["title"] or p["path"].stem):
+        for p in sorted(items, key=alpha_sort_key):
             lines.append(f"- [[{p['title'] or p['path'].stem}]]")
 
-    sources = [p for p in pages.values() if p["type"] == "sources"]
-    if sources:
-        section("Sources", sources)
-
-    entities = [p for p in pages.values() if p["type"] == "entities"]
-    if entities:
-        lines.append("\n## Entities\n")
+    def grouped_section(heading, items, sort_key=alpha_sort_key):
+        lines.append(f"\n## {heading}\n")
         by_category = {}
-        for p in entities:
+        for p in items:
             by_category.setdefault(p["category"] or "uncategorized", []).append(p)
         for category in sorted(by_category):
             lines.append(f"\n### {category.title()}\n")
-            for p in sorted(by_category[category], key=lambda p: p["title"] or p["path"].stem):
+            for p in sorted(by_category[category], key=sort_key):
                 lines.append(f"- [[{p['title'] or p['path'].stem}]]")
+
+    entities = [p for p in pages.values() if p["type"] == "entities"]
+    if entities:
+        grouped_section("Entities", entities)
 
     concepts = [p for p in pages.values() if p["type"] == "concepts"]
     if concepts:
@@ -317,6 +397,30 @@ def find_broken_links(wiki_dir):
             if target and target not in titles:
                 broken.add(f"{p['type']}/{p['path'].stem}.md -> [[{target}]]")
     return sorted(broken)
+
+
+def find_title_collisions(wiki_dir):
+    """`load_existing_pages` keys pages by title across all three types, so if the
+    same title exists under more than one type (e.g. both entities/Foo.md and
+    concepts/Foo.md), one silently shadows the other everywhere - the index, the
+    model's context on future runs, and future merge-lookups. Detected here by
+    globbing each type directory directly, bypassing that shared dict, purely for
+    visibility - logged for a human to resolve, nothing is auto-merged or deleted."""
+    titles_by_type = {}
+    for type_name in ("entities", "concepts", "sources"):
+        type_dir = wiki_dir / type_name
+        if not type_dir.exists():
+            continue
+        for path in type_dir.glob("*.md"):
+            fields, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+            title = fields.get("title") or path.stem
+            titles_by_type.setdefault(title, []).append(type_name)
+    collisions = [
+        f"\"{title}\" exists as: {', '.join(sorted(types))}"
+        for title, types in titles_by_type.items()
+        if len(types) > 1
+    ]
+    return sorted(collisions)
 
 
 def append_log(wiki_dir, entries):
@@ -357,12 +461,21 @@ def ingest_file(client, model, path, wiki_dir):
                     f"[existing {kind[:-1]} page \"{existing['title']}\"]:\n{existing['body']}"
                 )
 
-    generation = generate_pages(client, model, path, analysis, existing_context)
+    generation = generate_pages(client, model, path, text, analysis, existing_context)
 
     category_by_name = {e["name"]: e.get("category") for e in entities}
     is_existing_by_name = {item["name"]: item.get("is_existing", False) for item in entities + concepts}
 
-    source_filename = write_page(wiki_dir, "sources", path.stem, generation.get("source_page", ""), [str(path)])
+    book_label = extract_source_label(text)
+    range_match = PAGE_RANGE.search(path.stem)
+    if book_label and range_match:
+        source_title = f"{book_label} p{range_match.group(1)}-p{range_match.group(2)}"
+    else:
+        source_title = path.stem
+    source_filename = write_page(
+        wiki_dir, "sources", source_title, generation.get("source_page", ""), [str(path)],
+        category=book_label,
+    )
     log_entries = [f"processed `{path}` -> sources/{source_filename}.md"]
 
     omitted = [f for f in ("source_page", "entity_pages", "concept_pages") if f not in generation]
@@ -425,6 +538,7 @@ def main():
 
     rebuild_index(args.wiki_dir)
     all_log_entries.extend(f"BROKEN LINK: {entry}" for entry in find_broken_links(args.wiki_dir))
+    all_log_entries.extend(f"NOTE: title collision {entry}" for entry in find_title_collisions(args.wiki_dir))
     append_log(args.wiki_dir, all_log_entries)
     print(f"done - wiki written to {args.wiki_dir}")
 
