@@ -80,6 +80,30 @@ class TestFrontmatter(WikiTestCase):
         self.assertEqual(filename, "Kobold Bloodfang")
         self.assertTrue((self.wiki_dir / "entities" / "Kobold Bloodfang.md").exists())
 
+    def test_write_page_accumulates_sources_across_calls(self):
+        # regression: sources used to be overwritten on every call instead of
+        # accumulated, so merging a page into on a later ingest silently lost
+        # provenance from every earlier source that contributed to it
+        wi.write_page(self.wiki_dir, "entities", "Kreed", "body", ["doc1.md"], category="npc")
+        wi.write_page(self.wiki_dir, "entities", "Kreed", "updated body", ["doc2.md"], category="npc")
+        fields, _ = wi.parse_frontmatter((self.wiki_dir / "entities" / "Kreed.md").read_text(encoding="utf-8"))
+        self.assertEqual(fields["sources"], "doc1.md, doc2.md")
+
+    def test_write_page_repeated_source_is_not_duplicated(self):
+        wi.write_page(self.wiki_dir, "entities", "Kreed", "body", ["doc1.md"], category="npc")
+        wi.write_page(self.wiki_dir, "entities", "Kreed", "updated body", ["doc1.md"], category="npc")
+        fields, _ = wi.parse_frontmatter((self.wiki_dir / "entities" / "Kreed.md").read_text(encoding="utf-8"))
+        self.assertEqual(fields["sources"], "doc1.md")
+
+
+class TestSourceLabel(unittest.TestCase):
+    def test_extracts_label_from_leading_comment(self):
+        text = "<!-- source: 008-057_PZO9001 Burnt Offerings.pdf -->\n\nBody text."
+        self.assertEqual(wi.extract_source_label(text), "008-057_PZO9001 Burnt Offerings")
+
+    def test_returns_none_when_no_comment(self):
+        self.assertIsNone(wi.extract_source_label("Just plain text, no comment."))
+
 
 class TestIndexRebuild(WikiTestCase):
     def test_groups_entities_by_category_with_uncategorized_fallback(self):
@@ -98,12 +122,20 @@ class TestIndexRebuild(WikiTestCase):
         self.assertIn("[[Mystery Blob]]", index_text)
 
     def test_omits_sections_with_no_pages(self):
-        wi.write_page(self.wiki_dir, "sources", "doc.md", "body", ["s"])
+        wi.write_page(self.wiki_dir, "entities", "Kreed", "body", ["s"], category="npc")
         wi.rebuild_index(self.wiki_dir)
         index_text = (self.wiki_dir / "index.md").read_text(encoding="utf-8")
-        self.assertIn("## Sources", index_text)
-        self.assertNotIn("## Entities", index_text)
+        self.assertIn("## Entities", index_text)
         self.assertNotIn("## Concepts", index_text)
+
+    def test_sources_are_never_listed_in_index(self):
+        # the index is a map of the wiki's actual content, not its ingestion
+        # history - source pages still exist on disk but aren't surfaced here
+        wi.write_page(self.wiki_dir, "sources", "Burnt Offerings p1-p4", "body", ["s"], category="Burnt Offerings")
+        wi.rebuild_index(self.wiki_dir)
+        index_text = (self.wiki_dir / "index.md").read_text(encoding="utf-8")
+        self.assertNotIn("## Sources", index_text)
+        self.assertNotIn("Burnt Offerings p1-p4", index_text)
 
 
 class TestBrokenLinks(WikiTestCase):
@@ -115,6 +147,24 @@ class TestBrokenLinks(WikiTestCase):
         wi.write_page(self.wiki_dir, "entities", "Alice", "Friends with [[Bob]].", ["s"])
         wi.write_page(self.wiki_dir, "entities", "Bob", "Friends with [[Alice]].", ["s"])
         self.assertEqual(wi.find_broken_links(self.wiki_dir), [])
+
+
+class TestTitleCollisions(WikiTestCase):
+    def test_detects_cross_type_duplicate(self):
+        # regression: pages are keyed purely by title across all three types, so
+        # the same title existing under two types silently shadows one of them
+        # everywhere (index, future analyze_source context, future merges)
+        wi.write_page(self.wiki_dir, "entities", "Catacombs of Wrath", "body", ["s"])
+        wi.write_page(self.wiki_dir, "concepts", "Catacombs of Wrath", "body", ["s"])
+        self.assertEqual(
+            wi.find_title_collisions(self.wiki_dir),
+            ['"Catacombs of Wrath" exists as: concepts, entities'],
+        )
+
+    def test_no_collision_when_titles_distinct(self):
+        wi.write_page(self.wiki_dir, "entities", "Alice", "body", ["s"])
+        wi.write_page(self.wiki_dir, "concepts", "Bob Theory", "body", ["s"])
+        self.assertEqual(wi.find_title_collisions(self.wiki_dir), [])
 
 
 class TestIngestFileWithMockedLLM(WikiTestCase):
@@ -163,7 +213,12 @@ class TestIngestFileWithMockedLLM(WikiTestCase):
         self.assertTrue(any("merged into entities/Gavel Thuldrin Kreed.md" in e for e in log_entries))
         entity_files = list((self.wiki_dir / "entities").glob("*.md"))
         self.assertEqual(len(entity_files), 1)  # still just one page, not duplicated
-        self.assertIn("Updated body with more info.", entity_files[0].read_text(encoding="utf-8"))
+        entity_text = entity_files[0].read_text(encoding="utf-8")
+        self.assertIn("Updated body with more info.", entity_text)
+        # regression: sources used to be overwritten, not accumulated, on merge
+        fields, _ = wi.parse_frontmatter(entity_text)
+        self.assertIn(str(doc1), fields["sources"])
+        self.assertIn(str(doc2), fields["sources"])
 
     def test_source_text_is_truncated_to_max_chars(self):
         captured = {}
@@ -181,6 +236,25 @@ class TestIngestFileWithMockedLLM(WikiTestCase):
             wi.ingest_file(None, "model", src, self.wiki_dir)
 
         self.assertEqual(len(captured["text"]), 10)
+
+    def test_generate_pages_receives_source_text(self):
+        # regression: generate_pages used to only see bare entity/concept names,
+        # never the source text itself - with nothing to ground against, page
+        # depth couldn't scale to what the source actually supported
+        captured = {}
+
+        def fake_generate(client, model, path, text, analysis, existing_context):
+            captured["text"] = text
+            return make_generation()
+
+        src = self.tmp / "doc.md"
+        src.write_text("distinctive source text", encoding="utf-8")
+
+        with patch.object(wi, "analyze_source", return_value=make_analysis()), \
+             patch.object(wi, "generate_pages", fake_generate):
+            wi.ingest_file(None, "model", src, self.wiki_dir)
+
+        self.assertEqual(captured["text"], "distinctive source text")
 
     def test_review_notes_are_logged(self):
         analysis = make_analysis(review_notes="Contradicts an earlier source about Kreed's allegiance.")
